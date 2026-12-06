@@ -23,5 +23,13 @@ function tick() {
   document.getElementById("countdown").textContent = `${h}:${m}:${s}`;
 }
 
-tick();
-setInterval(tick, 1000);
+if (params.get("reason") === "blacklist") {
+  // permanent block: there is no "light comes back at midnight" to count down to
+  document.title = "Trang bị chặn — Lumina";
+  document.getElementById("message").textContent =
+    "Trang này nằm trong danh sách chặn của bạn.";
+  document.getElementById("reset-row").style.display = "none";
+} else {
+  tick();
+  setInterval(tick, 1000);
+}

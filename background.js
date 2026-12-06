@@ -3,6 +3,8 @@
 // browser window is focused AND the user isn't idle), checkpoints usage to
 // storage, and blocks a domain once its daily budget is spent.
 
+importScripts("shared/lumina-data.js");
+
 const TICK_ALARM = "lumina-tick";
 const TICK_MINUTES = 1; // checkpoint + enforcement granularity
 const IDLE_THRESHOLD_SECONDS = 15;
@@ -27,11 +29,20 @@ function getDomain(url) {
 }
 
 async function getAll() {
-  const data = await chrome.storage.local.get(["sites", "usage", "state"]);
+  const data = await chrome.storage.local.get([
+    "sites",
+    "usage",
+    "state",
+    "blacklist",
+    "deleted",
+  ]);
   return {
     sites: data.sites || {},
     usage: data.usage || {},
     state: data.state || { domain: null, since: null },
+    blacklist: data.blacklist || {},
+    // tombstones: when a site/blacklist entry was removed (used when merging imports)
+    deleted: data.deleted || { sites: {}, blacklist: {} },
   };
 }
 
@@ -141,6 +152,60 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   }
 });
 
+// ---------- permanent blacklist (declarativeNetRequest) ----------
+
+function blacklistBlockedPath(domain) {
+  return `/blocked/blocked.html?site=${encodeURIComponent(domain)}&reason=blacklist`;
+}
+
+// Rebuilds every dynamic rule from storage. Calls are chained so two
+// overlapping syncs can never collide on rule ids.
+let ruleSync = Promise.resolve();
+
+function syncBlacklistRules() {
+  ruleSync = ruleSync
+    .catch(() => {})
+    .then(async () => {
+      const { blacklist } = await getAll();
+      const existing = await chrome.declarativeNetRequest.getDynamicRules();
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds: existing.map((rule) => rule.id),
+        addRules: Object.keys(blacklist)
+          .sort()
+          .map((domain, i) => ({
+            id: i + 1,
+            priority: 1,
+            action: {
+              type: "redirect",
+              redirect: { extensionPath: blacklistBlockedPath(domain) },
+            },
+            // requestDomains also matches subdomains (m.example.com, ...)
+            condition: { requestDomains: [domain], resourceTypes: ["main_frame"] },
+          })),
+      });
+    });
+  return ruleSync;
+}
+
+// Rules only catch new navigations; push already-open tabs to the blocked page.
+async function sweepOpenTabs() {
+  const { blacklist } = await getAll();
+  if (!Object.keys(blacklist).length) return;
+  const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+  for (const tab of tabs) {
+    const domain = LuminaData.matchDomain(getDomain(tab.url) || "", blacklist);
+    if (domain) {
+      chrome.tabs.update(tab.id, {
+        url: chrome.runtime.getURL(blacklistBlockedPath(domain).slice(1)),
+      });
+    }
+  }
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.blacklist) syncBlacklistRules();
+});
+
 // ---------- event wiring ----------
 
 chrome.tabs.onActivated.addListener(() => refreshActive());
@@ -166,30 +231,37 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(TICK_ALARM, { periodInMinutes: TICK_MINUTES });
+  syncBlacklistRules();
 });
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(TICK_ALARM, { periodInMinutes: TICK_MINUTES });
+  syncBlacklistRules();
   refreshActive();
 });
 
 // ---------- messaging API for popup / dashboard ----------
 
+// Messages are handled one at a time: every handler reads storage, edits it and
+// writes it back, so overlapping handlers would silently overwrite each other.
+let messageQueue = Promise.resolve();
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
+  messageQueue = messageQueue.catch(() => {}).then(async () => {
     // flush pending time so callers always see fresh numbers
     await checkpoint({ restart: true });
-    const { sites, usage } = await getAll();
+    const { sites, usage, blacklist, deleted } = await getAll();
 
     switch (msg.type) {
       case "GET_SNAPSHOT": {
-        sendResponse({ sites, todayKey: todayKey(), usage });
+        sendResponse({ sites, blacklist, todayKey: todayKey(), usage });
         break;
       }
       case "ADD_SITE": {
         const domain = getDomain(
           msg.domain.includes("://") ? msg.domain : `https://${msg.domain}`
         ) || msg.domain.replace(/^www\./, "").trim().toLowerCase();
-        sites[domain] = { limitMinutes: msg.limitMinutes, addedAt: Date.now() };
+        const now = Date.now();
+        sites[domain] = { limitMinutes: msg.limitMinutes, addedAt: now, updatedAt: now };
         await chrome.storage.local.set({ sites });
         sendResponse({ ok: true, domain });
         break;
@@ -197,6 +269,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "UPDATE_SITE": {
         if (sites[msg.domain]) {
           sites[msg.domain].limitMinutes = msg.limitMinutes;
+          sites[msg.domain].updatedAt = Date.now();
           await chrome.storage.local.set({ sites });
         }
         sendResponse({ ok: true });
@@ -204,14 +277,76 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       case "REMOVE_SITE": {
         delete sites[msg.domain];
-        await chrome.storage.local.set({ sites });
+        deleted.sites[msg.domain] = Date.now();
+        await chrome.storage.local.set({ sites, deleted });
         await refreshActive();
         sendResponse({ ok: true });
+        break;
+      }
+      case "ADD_BLACKLIST": {
+        const domain = LuminaData.normalizeDomain(msg.domain);
+        if (!domain) {
+          sendResponse({ ok: false, error: "Tên trang không hợp lệ." });
+          break;
+        }
+        const now = Date.now();
+        blacklist[domain] = {
+          addedAt: blacklist[domain] ? blacklist[domain].addedAt : now,
+          updatedAt: now,
+        };
+        await chrome.storage.local.set({ blacklist });
+        await syncBlacklistRules();
+        await sweepOpenTabs();
+        sendResponse({ ok: true, domain });
+        break;
+      }
+      case "REMOVE_BLACKLIST": {
+        delete blacklist[msg.domain];
+        deleted.blacklist[msg.domain] = Date.now();
+        await chrome.storage.local.set({ blacklist, deleted });
+        await syncBlacklistRules();
+        sendResponse({ ok: true });
+        break;
+      }
+      case "EXPORT_DATA": {
+        sendResponse({
+          ok: true,
+          data: LuminaData.buildExport({ sites, blacklist, deleted }),
+        });
+        break;
+      }
+      case "IMPORT_DATA": {
+        // msg.payload: parsed JSON from the file; msg.mode: "merge" (default) | "replace"
+        const result = LuminaData.sanitizeImport(msg.payload);
+        if (!result.ok) {
+          sendResponse(result);
+          break;
+        }
+        const next =
+          msg.mode === "replace"
+            ? result.data
+            : LuminaData.mergeData({ sites, blacklist, deleted }, result.data);
+        await chrome.storage.local.set({
+          sites: next.sites,
+          blacklist: next.blacklist,
+          deleted: next.deleted,
+        });
+        await syncBlacklistRules();
+        await sweepOpenTabs();
+        await refreshActive();
+        sendResponse({
+          ok: true,
+          skipped: result.skipped,
+          counts: {
+            sites: Object.keys(next.sites).length,
+            blacklist: Object.keys(next.blacklist).length,
+          },
+        });
         break;
       }
       default:
         sendResponse({ ok: false, error: "unknown message type" });
     }
-  })();
+  });
   return true; // keep the message channel open for the async response
 });

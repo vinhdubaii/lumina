@@ -30,7 +30,8 @@
     "alarms",
     "tabs",
     "idle",
-    "webNavigation"
+    "webNavigation",
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "<all_urls>"
