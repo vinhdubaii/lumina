@@ -1,0 +1,109 @@
+name: Build CRX and release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "*.patch"
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create the tag and the release
+
+concurrency:
+  group: release-crx
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run tests
+        run: node --test
+
+      - name: Load signing key
+        env:
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+        run: |
+          if [ -z "$CRX_PRIVATE_KEY" ]; then
+            echo "::error::Secret CRX_PRIVATE_KEY is not set. Create one with 'openssl genrsa -out key.pem 2048' and add the file's contents under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$CRX_PRIVATE_KEY" > "$RUNNER_TEMP/key.pem"
+          openssl rsa -in "$RUNNER_TEMP/key.pem" -check -noout
+
+      - name: Compute version, tag and extension ID
+        id: meta
+        run: |
+          # One timestamp for everything. UTC by default; prefix `TZ=<zone>` to
+          # the date commands below if you want the tag in local time.
+          ts=$(date -u +%s)
+          tag="v$(date -u -d "@$ts" +%Y.%m.%d-%H%M%S)"
+          # Chrome versions: up to 4 integers (0-65535), no leading zeros.
+          # YYYY.MMDD.HHMM -> e.g. 2026.1206.1530 (10# strips the zeros).
+          version="$(date -u -d "@$ts" +%Y).$((10#$(date -u -d "@$ts" +%m%d))).$((10#$(date -u -d "@$ts" +%H%M)))"
+          ext_id=$(openssl rsa -in "$RUNNER_TEMP/key.pem" -pubout -outform DER 2>/dev/null | sha256sum | head -c32 | tr '0-9a-f' 'a-p')
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "ext_id=$ext_id"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stage extension files
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist release
+          # Everything except repo/CI files, so new folders are picked up automatically.
+          tar -cf - \
+            --exclude='./.git' --exclude='./.github' --exclude='./tests' \
+            --exclude='./dist' --exclude='./release' \
+            --exclude='*.md' --exclude='*.patch' --exclude='*.pem' \
+            . | tar -xf - -C dist
+          # Stamp the build's version into the packaged manifest (not committed).
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
+            m.version = process.env.VERSION;
+            m.version_name = process.env.TAG.replace(/^v/, "");
+            fs.writeFileSync("dist/manifest.json", JSON.stringify(m, null, 2) + "\n");
+          '
+
+      - name: Pack CRX and ZIP
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          npx --yes crx3@2.0.0 \
+            --keyPath "$RUNNER_TEMP/key.pem" \
+            --crxPath "release/lumina-$TAG.crx" \
+            --zipPath "release/lumina-$TAG.zip" \
+            -- dist
+          head -c 4 "release/lumina-$TAG.crx" | grep -q '^Cr24' # sanity check
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXT_ID: ${{ steps.meta.outputs.ext_id }}
+        run: |
+          gh release create "$TAG" release/* \
+            --target "$GITHUB_SHA" \
+            --title "Lumina $TAG" \
+            --notes "Extension version \`$VERSION\` · extension ID \`$EXT_ID\`" \
+            --generate-notes
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key.pem"
